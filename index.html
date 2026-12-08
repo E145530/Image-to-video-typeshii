@@ -25,6 +25,8 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 textarea{width:100%;box-sizing:border-box;height:90px;background:#000;color:var(--mute);border:1px solid var(--line);border-radius:12px;padding:10px;font:12px ui-monospace,monospace}
 #note{min-height:1.5em}
 @media(max-width:600px){body{font-size:16px}h1{font-size:32px}button,.file{font-size:16px;padding:12px 20px}#stage{min-height:260px}.controls{grid-template-columns:minmax(0,1fr)}label{font-size:15px}}
+select{font:500 14px var(--head);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:999px;padding:10px 14px}
+@media(max-width:600px){select{font-size:16px;padding:12px 14px}}
 </style>
 <main>
 <header><h1>Signature Intro</h1><p>Drop in a logo and watch it write itself. Your picture stays in your browser.</p></header>
@@ -51,6 +53,8 @@ textarea{width:100%;box-sizing:border-box;height:90px;background:#000;color:var(
  <button class="primary" id="copySvg">Copy animated SVG</button>
  <button id="copyReact">Copy React component</button>
  <button id="dl" hidden>Download SVG</button>
+ <button class="primary" id="mp4">Download MP4</button>
+ <select id="vsize" aria-label="Video size"><option value="1280x720">Video 16:9 (1280×720)</option><option value="1080x1080">Video square (1080×1080)</option><option value="1080x1920">Video vertical (1080×1920)</option></select>
 </div>
 <p id="note" role="status">Showing your signature. Upload your own logo to replace it.</p>
 <textarea id="code" readonly aria-label="Exported code"></textarea>
@@ -262,6 +266,92 @@ st.ondragover=e=>{e.preventDefault();st.classList.add('over')};
 st.ondragleave=()=>st.classList.remove('over');
 st.ondrop=e=>{e.preventDefault();st.classList.remove('over');load(e.dataTransfer.files[0])};
 $('replay').onclick=play;
+
+/* ---------- MP4 export: seek the SVG animation frame by frame, encode H.264 with WebCodecs, wrap in MP4 ---------- */
+const cat=a=>{let n=0;for(const x of a)n+=x.length;const o=new Uint8Array(n);let p=0;for(const x of a){o.set(x,p);p+=x.length}return o};
+const u8=(...v)=>Uint8Array.from(v),u16=n=>u8(n>>8&255,n&255),u32=n=>u8(n>>>24&255,n>>>16&255,n>>>8&255,n&255);
+const fcc=s=>u8(...[...s].map(c=>c.charCodeAt(0))),zero=n=>new Uint8Array(n);
+const box=(t,...p)=>{const b=cat(p);return cat([u32(b.length+8),fcc(t),b])};
+const MAT=cat([u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000)]);
+function mux(samples,desc,W,H,fps){
+  const n=samples.length,dur=n,mdur=Math.round(n*1000/fps);
+  const sync=[];samples.forEach((s,i)=>{if(s.key)sync.push(i+1)});
+  const moov=off=>box('moov',
+    box('mvhd',u32(0),u32(0),u32(0),u32(1000),u32(mdur),u32(0x10000),u16(0x100),zero(10),MAT,zero(24),u32(2)),
+    box('trak',
+      box('tkhd',u32(3),u32(0),u32(0),u32(1),u32(0),u32(mdur),zero(8),u16(0),u16(0),u16(0),u16(0),MAT,u32(W<<16),u32(H<<16)),
+      box('mdia',
+        box('mdhd',u32(0),u32(0),u32(0),u32(fps),u32(dur),u16(0x55c4),u16(0)),
+        box('hdlr',u32(0),u32(0),fcc('vide'),zero(12),fcc('VideoHandler'),zero(1)),
+        box('minf',
+          box('vmhd',u32(1),zero(8)),
+          box('dinf',box('dref',u32(0),u32(1),box('url ',u32(1)))),
+          box('stbl',
+            box('stsd',u32(0),u32(1),box('avc1',zero(6),u16(1),zero(16),u16(W),u16(H),u32(0x480000),u32(0x480000),u32(0),u16(1),zero(32),u16(0x18),u16(0xffff),box('avcC',desc))),
+            box('stts',u32(0),u32(1),u32(n),u32(1)),
+            box('stss',u32(0),u32(sync.length),...sync.map(u32)),
+            box('stsc',u32(0),u32(1),u32(1),u32(n),u32(1)),
+            box('stsz',u32(0),u32(0),u32(n),...samples.map(s=>u32(s.data.length))),
+            box('stco',u32(0),u32(1),u32(off)))))));
+  const ftyp=box('ftyp',fcc('isom'),u32(512),fcc('isom'),fcc('iso2'),fcc('avc1'),fcc('mp41'));
+  const size=moov(0).length,off=ftyp.length+size+8;
+  const body=cat(samples.map(s=>s.data));
+  return new Blob([ftyp,moov(off),u32(body.length+8),fcc('mdat'),body],{type:'video/mp4'});
+}
+const tick=()=>new Promise(r=>setTimeout(r));
+let exporting=false;
+async function exportMp4(){
+  if(exporting||!svgText)return;
+  const note=$('note');
+  if(!window.VideoEncoder||!window.VideoFrame){note.textContent='This browser cannot make MP4 files. Try the latest Chrome, Edge or Safari.';return}
+  const [VW,VH]=$('vsize').value.split('x').map(Number),FPS=30,N=Math.ceil((runTime+.4)*FPS);
+  let cfg=null;
+  for(const codec of['avc1.64002A','avc1.4D002A','avc1.42002A']){
+    const c={codec,width:VW,height:VH,bitrate:VW*VH>1e6?10e6:6e6,framerate:FPS,avc:{format:'avc'}};
+    try{if((await VideoEncoder.isConfigSupported(c)).supported){cfg=c;break}}catch{}
+  }
+  if(!cfg){note.textContent='This device cannot encode '+VW+'×'+VH+' video. Pick a smaller size.';return}
+  exporting=true;$('mp4').disabled=true;
+  const holder=document.createElement('div');
+  holder.style.cssText='position:fixed;left:-99999px;top:0;width:'+VW+'px;height:'+VH+'px;pointer-events:none';
+  holder.innerHTML=svgText.replace(/@media \(prefers-reduced-motion:reduce\)\{.*?(?=<\/style>)/s,'');
+  document.body.appendChild(holder);
+  const live=holder.querySelector('svg'),vb=live.viewBox.baseVal;
+  const sc=Math.min(VW*.84/vb.width,VH*.84/vb.height),dw=Math.round(vb.width*sc),dh=Math.round(vb.height*sc);
+  const cv=document.createElement('canvas');cv.width=VW;cv.height=VH;const cx=cv.getContext('2d');
+  const bg=$('light').checked?'#f4f6fb':'#000000';
+  const samples=[];let desc=null,err=null;
+  const enc=new VideoEncoder({
+    output:(ch,meta)=>{const b=new Uint8Array(ch.byteLength);ch.copyTo(b);samples.push({data:b,key:ch.type==='key'});if(meta&&meta.decoderConfig&&meta.decoderConfig.description)desc=new Uint8Array(meta.decoderConfig.description.buffer||meta.decoderConfig.description)},
+    error:e=>{err=e}
+  });
+  try{
+    enc.configure(cfg);
+    const anims=live.getAnimations({subtree:true});
+    for(let i=0;i<N&&!err;i++){
+      anims.forEach(a=>{a.pause();a.currentTime=i/FPS*1000});
+      const clone=live.cloneNode(true),A=live.querySelectorAll('*'),B=clone.querySelectorAll('*');
+      A.forEach((el,k)=>{const cs=getComputedStyle(el),s=B[k].style;s.animation='none';s.opacity=cs.opacity;if(el.tagName==='path')s.strokeDashoffset=cs.strokeDashoffset});
+      clone.setAttribute('width',dw);clone.setAttribute('height',dh);
+      const st=clone.querySelector('style');if(st)st.textContent=st.textContent.replace(/@media \(prefers-reduced-motion:reduce\)\{.*$/s,'');
+      const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)],{type:'image/svg+xml'}));
+      const img=new Image();img.src=url;await img.decode();
+      cx.fillStyle=bg;cx.fillRect(0,0,VW,VH);cx.drawImage(img,(VW-dw)/2,(VH-dh)/2,dw,dh);URL.revokeObjectURL(url);
+      const vf=new VideoFrame(cv,{timestamp:Math.round(i*1e6/FPS),duration:Math.round(1e6/FPS)});
+      enc.encode(vf,{keyFrame:i%FPS===0});vf.close();
+      while(enc.encodeQueueSize>6)await tick();
+      if(i%6===0){note.textContent='Making MP4… '+Math.round(i/N*100)+'%';await tick()}
+    }
+    await enc.flush();
+    if(err)throw err;
+    if(!desc||!samples.length)throw new Error('no video data');
+    const blob=mux(samples,desc,VW,VH,FPS);
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='logo-intro.mp4';document.body.appendChild(a);a.click();a.remove();
+    note.textContent='MP4 ready ('+VW+'×'+VH+', '+(runTime+.4).toFixed(1)+' s). If it did not download, check your browser downloads.';
+  }catch(e){note.textContent='MP4 export failed: '+(e.message||e)}
+  finally{try{enc.close()}catch{}holder.remove();exporting=false;$('mp4').disabled=false}
+}
+$('mp4').onclick=exportMp4;
 
 // the signature look (draw, hold, fade out) is the default; the older modes keep their own endings
 const modes=['sig','pen','outline'];
